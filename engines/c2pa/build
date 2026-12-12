@@ -1,0 +1,46 @@
+#!/bin/sh
+set -eu
+
+engine=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+mkdir -p "${1:-$engine/.build}"
+out=$(CDPATH='' cd -- "${1:-$engine/.build}" && pwd)
+archives=${DOC_PROVENANCE_C2PA_ARCHIVES:-$out/archives}
+mkdir -p "$archives"
+work=$(mktemp -d "$out/sources.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT TERM
+
+archive() {
+    name=$1
+    url=$2
+    checksum=$3
+    if [ ! -f "$archives/$name" ]; then
+        curl --fail --silent --show-error --location --proto '=https' \
+            --output "$work/$name" "$url"
+        printf '%s  %s\n' "$checksum" "$work/$name" | shasum -a 256 --check --status
+        mv -- "$work/$name" "$archives/$name"
+    fi
+    printf '%s  %s\n' "$checksum" "$archives/$name" | shasum -a 256 --check
+}
+
+cai=c2pa-rs-075147f99a772b0ccd8a9e08bbc7b8d69eaae091.tar.gz
+lopdf=lopdf-0.45.0.crate
+archive "$cai" \
+    'https://codeload.github.com/contentauth/c2pa-rs/tar.gz/075147f99a772b0ccd8a9e08bbc7b8d69eaae091' \
+    ce694db1611a7ab9330f517bdf60a680920a007b91211896fb5020a6c6693c45
+archive "$lopdf" 'https://static.crates.io/crates/lopdf/lopdf-0.45.0.crate' \
+    bfffda0fe1ab0157e1a13c14bebd3f28671f2fccb7922f0722ec53926e6922d3
+mkdir "$work/cai" "$work/lopdf"
+tar -xzf "$archives/$cai" --strip-components=1 -C "$work/cai"
+tar -xzf "$archives/$lopdf" --strip-components=1 -C "$work/lopdf"
+patch --batch --forward -p1 -d "$work/cai" < "$engine/patches/cai.patch"
+patch --batch --forward -p1 -d "$work/lopdf" < "$engine/patches/lopdf.patch"
+
+export CARGO_TARGET_DIR="$out/target"
+cargo --config "patch.crates-io.c2pa.path=\"$work/cai/sdk\"" \
+    --config "patch.crates-io.lopdf.path=\"$work/lopdf\"" \
+    build --locked --release --manifest-path "$engine/Cargo.toml" --bins --example fixture
+python3 "$engine/test_engine.py" "$out/target/release/doc-provenance-c2pa" \
+    "$out/target/release/examples/fixture" "$work/cai/sdk/tests/fixtures"
+cp -- "$out/target/release/doc-provenance-c2pa" "$out/doc-provenance-c2pa.tmp"
+mv -- "$out/doc-provenance-c2pa.tmp" "$out/doc-provenance-c2pa"

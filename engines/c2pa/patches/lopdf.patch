@@ -1,0 +1,61 @@
+--- a/src/document.rs
++++ b/src/document.rs
+@@ -51,6 +51,9 @@
+     /// It is used to support incremental updates in PDFs.
+     /// Default value is `0`.
+     pub xref_start: usize,
++
++    /// Cross-reference offsets followed during strict loading, newest first.
++    pub xref_chain: Vec<usize>,
+ 
+     /// The encryption state stores the parameters that were used to decrypt this document if the
+     /// document has been decrypted.
+@@ -71,6 +74,7 @@
+             bookmarks: Vec::new(),
+             bookmark_table: HashMap::new(),
+             xref_start: 0,
++            xref_chain: Vec::new(),
+             encryption_state: None,
+         }
+     }
+@@ -94,6 +98,7 @@
+             bookmarks: Vec::new(),
+             bookmark_table: HashMap::new(),
+             xref_start: 0,
++            xref_chain: Vec::new(),
+             encryption_state: None,
+         }
+     }
+--- a/src/reader.rs
++++ b/src/reader.rs
+@@ -1364,14 +1364,18 @@
+         }
+         let xref_start = self.correct_xref_offset(xref_start);
+         self.document.xref_start = xref_start;
++        self.document.xref_chain.push(xref_start);
+ 
+         let (mut xref, mut trailer) = self.xref_and_trailer_at(xref_start)?;
+ 
+         // Read previous Xrefs of linearized or incremental updated document.
+-        let mut already_seen = HashSet::new();
++        let mut already_seen = HashSet::from([xref_start as i64]);
+         let mut prev_xref_start = trailer.remove(b"Prev");
+         while let Some(prev) = prev_xref_start.and_then(|offset| offset.as_i64().ok()) {
+             if already_seen.contains(&prev) {
++                if self.strict {
++                    return Err(Error::Xref(XrefError::PrevStart));
++                }
+                 break;
+             }
+             already_seen.insert(prev);
+@@ -1379,6 +1383,10 @@
+                 return Err(Error::Xref(XrefError::PrevStart));
+             }
+ 
++            if self.strict && self.document.xref_chain.len() >= 32 {
++                return Err(Error::Xref(XrefError::PrevStart));
++            }
++            self.document.xref_chain.push(prev as usize);
+             let (prev_xref, prev_trailer) = self.xref_and_trailer_at(prev as usize)?;
+             xref.merge(prev_xref);
+ 

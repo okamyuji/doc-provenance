@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+
+cd "$(git rev-parse --show-toplevel)"
+if ! git diff --quiet -- "*.go" go.mod go.sum .golangci.yml ||
+    [ -n "$(git ls-files --others --exclude-standard -- "*.go" go.mod go.sum .golangci.yml)" ]; then
+    printf "%s\n" "Stage Go source and configuration changes before running the checks." >&2
+    exit 1
+fi
+
+unformatted=$(git ls-files -z -- "*.go" | xargs -0 gofmt -l)
+if [ -n "$unformatted" ]; then
+    printf "Run go fmt ./... and stage the listed files:\n%s\n" "$unformatted" >&2
+    exit 1
+fi
+
+go vet ./...
+govulncheck ./...
+staticcheck ./...
+golangci-lint run
+go test -shuffle=on -count=1 ./...

@@ -1,0 +1,17 @@
+/.quality/
+/engines/pdf/target/
+/infra/.terraform/
+/infra/*.tfstate*
+/infra/*.tfplan
+/infra/*.tfvars
+/infra/*.tfvars.json
+/infra/.terraform.tfstate.lock.info
+.env
+.env.*
+.aws/
+*.pem
+*.key
+*.p12
+*.pfx
+*.olean
+*.ilean

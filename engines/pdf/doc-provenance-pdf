@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /usr/bin/env -i /opt/java/openjdk/bin/java -Xmx512m -Djava.awt.headless=true -Djava.io.tmpdir=/work -cp '/opt/doc-provenance/pdf/pdf-engine-0.1.0.jar:/opt/doc-provenance/pdf/lib/*' dev.docprovenance.pdf.Worker

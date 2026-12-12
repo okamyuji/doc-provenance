@@ -1,0 +1,688 @@
+--- a/sdk/src/asset_handlers/mod.rs
++++ b/sdk/src/asset_handlers/mod.rs
+@@ -35,3 +35,5 @@
+ pub(crate) mod pdf;
+ #[cfg(feature = "pdf")]
+ pub mod pdf_io;
++#[cfg(feature = "pdf")]
++mod pdf_revision;
+--- a/sdk/src/asset_handlers/pdf.rs
++++ b/sdk/src/asset_handlers/pdf.rs
+@@ -14,13 +14,16 @@
+ // TODO: Remove this after we finish the PDF write feature.
+ #![allow(dead_code)]
+ 
+-use std::io::{Read, Write};
++use std::{
++    collections::HashSet,
++    io::{Read, Write},
++};
+ 
+ use flate2::{Decompress, FlushDecompress, Status};
+ use lopdf::{
+-    dictionary, Document, LoadOptions, Object,
++    Dictionary, Document, LoadOptions, Object,
+     Object::{Array, Name, Reference},
+-    ObjectId, Stream,
++    ObjectId, Stream, dictionary,
+ };
+ use thiserror::Error;
+ 
+@@ -68,7 +71,9 @@
+     /// A manifest is present, but its object is recorded via a compressed xref
+     /// entry (stored inside an `/ObjStm`), which carries no byte offset in the
+     /// outer file — its raw byte range can't be located this way.
+-    #[error("C2PA manifest object is stored in a compressed xref entry; its byte range can't be determined")]
++    #[error(
++        "C2PA manifest object is stored in a compressed xref entry; its byte range can't be determined"
++    )]
+     ManifestObjectNotByteAddressable,
+ 
+     #[error("Invalid PDF manifest stream: {0}")]
+@@ -412,6 +417,141 @@
+             },
+         )?;
+         Ok(Self { document })
++    }
++
++    pub(super) fn from_bytes_strict(bytes: &[u8]) -> Result<Self, Error> {
++        let document = Document::load_mem_with_options(
++            bytes,
++            LoadOptions {
++                strict: true,
++                max_decompressed_size: Some(MAX_PDF_DECOMPRESSED_SIZE),
++                ..Default::default()
++            },
++        )?;
++        Ok(Self { document })
++    }
++
++    pub(super) fn xref_chain(&self) -> &[usize] {
++        &self.document.xref_chain
++    }
++
++    pub(super) fn is_linearized(&self) -> bool {
++        self.document.objects.values().any(|object| {
++            object
++                .as_dict()
++                .ok()
++                .is_some_and(|dict| dict.has(b"Linearized"))
++        })
++    }
++
++    pub(super) fn revision_manifest(&self) -> Result<Option<(u64, Vec<u8>, Vec<u8>)>, Error> {
++        if self.document.trailer.has(b"Encrypt") || self.document.was_encrypted() {
++            return Err(Error::UnsupportedManifestEncoding);
++        }
++        let catalog = self.document.catalog()?;
++        if !catalog.has(ASSOCIATED_FILE_KEY) {
++            return Ok(None);
++        }
++        let mut matched = None;
++        for value in self.associated_files()? {
++            let id = value.as_reference()?;
++            let filespec = self.document.get_object(id)?.as_dict()?;
++            if filespec.has(AF_RELATIONSHIP_KEY)
++                && filespec
++                    .get_deref(AF_RELATIONSHIP_KEY, &self.document)?
++                    .as_name()?
++                    == C2PA_RELATIONSHIP
++            {
++                // C2PA 2.5 §8.5.2.2 treats multiple stores as not located.
++                if matched.replace(id).is_some() {
++                    return Ok(None);
++                }
++            }
++        }
++        let Some(id) = matched else {
++            return Ok(None);
++        };
++        if catalog.has(b"Perms")
++            && catalog
++                .get_deref(b"Perms", &self.document)?
++                .as_dict()?
++                .has(b"DocMDP")
++        {
++            return Err(Error::InvalidManifestStream(
++                "DocMDP permissions not verified",
++            ));
++        }
++        if !self.name_tree_references(catalog, id)? && !self.attachment_references(id)? {
++            return Err(Error::InvalidManifestStream(
++                "missing secondary file specification reference",
++            ));
++        }
++        let stream = self.manifest_stream()?.ok_or(Error::NoManifest)?;
++        let subtype = stream.dict.get(b"Subtype")?.as_name()?;
++        if subtype != b"application/c2pa" {
++            return Err(Error::InvalidManifestStream(
++                "missing application/c2pa subtype",
++            ));
++        }
++        let offset = self
++            .manifest_object_offset()?
++            .ok_or(Error::ManifestObjectNotByteAddressable)?;
++        let decoded = Self::decode_manifest_stream(stream, 8 * 1024 * 1024)?;
++        Ok(Some((offset, stream.content.clone(), decoded)))
++    }
++
++    fn name_tree_references(&self, catalog: &Dictionary, id: ObjectId) -> Result<bool, Error> {
++        if !catalog.has(NAMES_KEY) {
++            return Ok(false);
++        }
++        let names = catalog.get_deref(NAMES_KEY, &self.document)?.as_dict()?;
++        if !names.has(EMBEDDED_FILES_KEY) {
++            return Ok(false);
++        }
++        let root = names
++            .get_deref(EMBEDDED_FILES_KEY, &self.document)?
++            .as_dict()?;
++        let mut pending = vec![root];
++        let mut visited = HashSet::new();
++        while let Some(node) = pending.pop() {
++            if node.has(NAMES_KEY) {
++                let entries = node.get_deref(NAMES_KEY, &self.document)?.as_array()?;
++                let mut pairs = entries.chunks_exact(2);
++                if !pairs.remainder().is_empty() {
++                    return Err(Error::InvalidManifestStream(
++                        "invalid embedded files name tree",
++                    ));
++                }
++                if pairs
++                    .any(|pair| pair[0].as_str().is_ok() && pair[1].as_reference().ok() == Some(id))
++                {
++                    return Ok(true);
++                }
++            }
++            if node.has(b"Kids") {
++                for child in node.get_deref(b"Kids", &self.document)?.as_array()? {
++                    let reference = child.as_reference()?;
++                    if visited.insert(reference) {
++                        pending.push(self.document.get_dictionary(reference)?);
++                    }
++                }
++            }
++        }
++        Ok(false)
++    }
++
++    fn attachment_references(&self, id: ObjectId) -> Result<bool, Error> {
++        for page in self.document.page_iter() {
++            for attachment in self.document.get_page_annotations(page)? {
++                if attachment.get(SUBTYPE_KEY).and_then(Object::as_name).ok()
++                    == Some(b"FileAttachment")
++                    && attachment.get(b"FS").and_then(Object::as_reference).ok() == Some(id)
++                {
++                    return Ok(true);
++                }
++            }
++        }
++        Ok(false)
+     }
+ 
+     fn decode_manifest_stream(stream: &Stream, limit: usize) -> Result<Vec<u8>, Error> {
+@@ -673,7 +813,10 @@
+     /// Adds the provided `bytes` as a `StreamDictionary` to the PDF document. Returns the
+     /// [Reference] of the added [Object].
+     fn add_c2pa_embedded_file_stream(&mut self, bytes: Vec<u8>) -> ObjectId {
+-        let stream = Stream::new(dictionary! {}, bytes);
++        let stream = Stream::new(
++            dictionary! { TYPE_KEY => Name("EmbeddedFile".into()), SUBTYPE_KEY => Name(C2PA_MIME_TYPE.as_bytes().into()) },
++            bytes,
++        );
+ 
+         self.document.add_object(stream)
+     }
+@@ -757,7 +900,7 @@
+ pub(crate) mod tests {
+     #![allow(clippy::unwrap_used)]
+ 
+-    use flate2::{write::ZlibEncoder, Compression};
++    use flate2::{Compression, write::ZlibEncoder};
+ 
+     use super::*;
+ 
+@@ -953,11 +1096,13 @@
+             .unwrap();
+         assert!(reader.active_manifest().is_some());
+         assert_eq!(reader.validation_state(), ValidationState::Invalid);
+-        assert!(reader
+-            .validation_status()
+-            .unwrap()
+-            .iter()
+-            .any(|status| status.code() == "assertion.dataHash.mismatch"));
++        assert!(
++            reader
++                .validation_status()
++                .unwrap()
++                .iter()
++                .any(|status| status.code() == "assertion.dataHash.mismatch")
++        );
+     }
+ 
+     #[cfg(all(target_arch = "wasm32", not(target_os = "wasi")))]
+@@ -981,7 +1126,7 @@
+     fn test_rejects_pdf_with_oversized_xref_stream() {
+         use std::io::Cursor;
+ 
+-        use flate2::{write::ZlibEncoder, Compression};
++        use flate2::{Compression, write::ZlibEncoder};
+ 
+         const XREF_ENTRY_COUNT: usize = 10_000_000;
+         const XREF_ENTRY_SIZE: usize = 7;
+--- a/sdk/src/asset_handlers/pdf_io.rs
++++ b/sdk/src/asset_handlers/pdf_io.rs
+@@ -11,13 +11,18 @@
+ // specific language governing permissions and limitations under
+ // each license.
+ 
++use std::io::Read;
++
+ use crate::{
+-    asset_handlers::pdf::{C2paPdf, Pdf},
++    Error::{self, JumbfNotFound, NotImplemented},
++    asset_handlers::{
++        pdf::{C2paPdf, Pdf},
++        pdf_revision,
++    },
+     asset_io::{
+         AssetIO, C2paReader, C2paWriter, ComposedManifestRef, ObjectLocations, ObjectType,
+         ReadSeek, ReadWriteSeek, RemoteManifestUrl, WriteXmp,
+     },
+-    Error::{self, JumbfNotFound, NotImplemented},
+ };
+ 
+ static SUPPORTED_TYPES: [&str; 2] = ["pdf", "application/pdf"];
+@@ -31,7 +36,7 @@
+ /// real defense against locking onto a `stream` substring inside unrelated
+ /// dict content (e.g. a crafted string value) is the content-equality check
+ /// the caller performs on the result, not this bound.
+-fn find_stream_content_start(bytes: &[u8], header_offset: usize) -> Option<usize> {
++pub(super) fn find_stream_content_start(bytes: &[u8], header_offset: usize) -> Option<usize> {
+     const NEEDLE: &[u8] = b"stream";
+     const MAX_DICT_SCAN: usize = 8192;
+ 
+@@ -120,8 +125,14 @@
+     fn read_c2pa(&self, input_stream: &mut dyn ReadSeek) -> crate::Result<Vec<u8>> {
+         input_stream.rewind()?;
+ 
+-        let pdf = Pdf::from_reader(input_stream).map_err(|e| Error::InvalidAsset(e.to_string()))?;
+-        self.read_manifest_bytes(pdf)
++        let mut bytes = Vec::new();
++        std::io::Read::take(input_stream, 64 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
++        if bytes.len() > 64 * 1024 * 1024 {
++            return Err(NotImplemented("PDF input exceeds read limit".into()));
++        }
++        pdf_revision::inventory(&bytes)?
++            .map(|verified| verified.store)
++            .ok_or(JumbfNotFound)
+     }
+ 
+     fn read_xmp(&self, input_stream: &mut dyn ReadSeek) -> Option<String> {
+@@ -138,6 +149,7 @@
+ }
+ 
+ impl PdfIO {
++    #[cfg(test)]
+     fn read_manifest_bytes(&self, pdf: impl C2paPdf) -> crate::Result<Vec<u8>> {
+         let result = pdf
+             .read_manifest_bytes()
+@@ -223,7 +235,11 @@
+         input_stream.read_to_end(&mut bytes)?;
+         let file_len = bytes.len() as u64;
+ 
+-        let Some(location) = locate_manifest_content(&bytes)? else {
++        let Some(location) = pdf_revision::inventory(&bytes)?.map(|item| ManifestLocation {
++            offset: item.start,
++            length: item.length,
++            filtered: item.filtered,
++        }) else {
+             // No manifest embedded yet: report a placeholder at the end of the file,
+             // since a full rewrite always appends the new stream object last.
+             return Ok(vec![
+@@ -368,8 +384,8 @@
+         asset_handlers,
+         asset_handlers::{
+             pdf::{
++                MockC2paPdf, Pdf,
+                 tests::{flate_manifest_stream, pdf_with_manifest_stream},
+-                MockC2paPdf, Pdf,
+             },
+             pdf_io::PdfIO,
+         },
+@@ -435,7 +451,7 @@
+ 
+     #[test]
+     fn test_manifest_decoding_failures_preserve_the_cause() {
+-        use lopdf::{dictionary, Stream};
++        use lopdf::{Stream, dictionary};
+ 
+         let pdf_io = PdfIO::new("pdf");
+         for (stream, expected) in [
+@@ -590,7 +606,7 @@
+     // depend on byte-splicing arithmetic.
+     #[test]
+     fn test_locate_manifest_content_rejects_decoy_stream_keyword() {
+-        use lopdf::{dictionary, Document, Object, Stream};
++        use lopdf::{Document, Object, Stream, dictionary};
+ 
+         let manifest = vec![10u8, 20u8, 30u8, 40u8, 50u8];
+ 
+--- /dev/null
++++ b/sdk/src/asset_handlers/pdf_revision.rs
+@@ -0,0 +1,233 @@
++// Copyright 2026 DocProvenance contributors.
++// SPDX-License-Identifier: Apache-2.0 OR MIT
++
++use std::{
++    collections::{BTreeMap, HashSet},
++    io::Cursor,
++};
++
++use super::{pdf::Pdf, pdf_io::find_stream_content_start};
++use crate::{
++    Error,
++    jumbf::boxes::{BoxReader, CAI_BLOCK_UUID},
++};
++
++const MAX_STORE: usize = 8 * 1024 * 1024;
++
++pub(super) struct Inventory {
++    pub store: Vec<u8>,
++    pub start: u64,
++    pub length: u64,
++    pub filtered: bool,
++}
++
++fn unavailable(reason: &str) -> Error {
++    Error::NotImplemented(format!("unsupported PDF revision inventory: {reason}"))
++}
++
++pub(super) fn inventory(bytes: &[u8]) -> crate::Result<Option<Inventory>> {
++    let latest =
++        Pdf::from_bytes_strict(bytes).map_err(|_| unavailable("strict xref validation failed"))?;
++    let chain = latest.xref_chain();
++    let last = *chain
++        .first()
++        .ok_or_else(|| unavailable("missing xref chain"))?;
++    let frames = revision_ends(bytes, chain)?;
++    let latest_end = *frames
++        .get(&last)
++        .ok_or_else(|| unavailable("latest xref has no complete revision"))?;
++    if !bytes[latest_end..].iter().all(u8::is_ascii_whitespace) {
++        return Err(unavailable("unexpected data after latest revision"));
++    }
++
++    let mut prefixes = Vec::new();
++    for (index, &offset) in chain.iter().enumerate() {
++        if index > 0 && offset > chain[index - 1] {
++            // The main xref of a linearized base rendition sits after the first-page xref.
++            if index + 1 == chain.len() && !frames.contains_key(&offset) {
++                continue;
++            }
++            return Err(unavailable("non-authoritative forward xref"));
++        }
++        let end = *frames
++            .get(&offset)
++            .ok_or_else(|| unavailable("missing historical EOF"))?;
++        if prefixes
++            .last()
++            .is_some_and(|prefix: &(usize, usize)| end >= prefix.1)
++        {
++            return Err(unavailable("unexpected historical revision order"));
++        }
++        prefixes.push((index, end));
++    }
++
++    let mut revisions = Vec::new();
++    let mut remaining_bytes = MAX_STORE;
++    let mut seen = HashSet::new();
++    for (index, end) in prefixes.into_iter().rev() {
++        let previous;
++        let pdf = if index == 0 {
++            &latest
++        } else {
++            previous = Pdf::from_bytes_strict(&bytes[..end])
++                .map_err(|_| unavailable("strict historical PDF parse failed"))?;
++            if previous.xref_chain() != &chain[index..] {
++                return Err(unavailable("inconsistent historical xref chain"));
++            }
++            &previous
++        };
++        if pdf.xref_chain().windows(2).any(|pair| pair[1] > pair[0]) {
++            // The latest parsed objects still contain the base file's linearization dictionary.
++            if !pdf.is_linearized() {
++                return Err(unavailable("unsupported forward xref"));
++            }
++        }
++        let Some((offset, raw, store)) = pdf
++            .revision_manifest()
++            .map_err(|_| unavailable("unreadable PDF manifest"))?
++        else {
++            continue;
++        };
++        if !seen.insert(offset) {
++            continue;
++        }
++        let start = find_stream_content_start(&bytes[..end], offset as usize)
++            .ok_or_else(|| unavailable("manifest has no bounded raw stream"))?;
++        if bytes.get(start..start.saturating_add(raw.len())) != Some(raw.as_slice()) {
++            return Err(unavailable(
++                "raw PDF stream does not match parsed embedded file",
++            ));
++        }
++        remaining_bytes = remaining_bytes
++            .checked_sub(store.len())
++            .ok_or_else(|| unavailable("combined decoded C2PA stores exceed size limit"))?;
++        let filtered = raw != store;
++        revisions.push(Inventory {
++            store,
++            start: start as u64,
++            length: raw.len() as u64,
++            filtered,
++        });
++    }
++
++    let Some(active) = revisions.pop() else {
++        return Ok(None);
++    };
++    if revisions.is_empty() {
++        return Ok(Some(active));
++    }
++    let store = merge(
++        revisions
++            .iter()
++            .map(|revision| revision.store.as_slice())
++            .chain(std::iter::once(active.store.as_slice())),
++    )?;
++    Ok(Some(Inventory { store, ..active }))
++}
++
++fn revision_ends(bytes: &[u8], chain: &[usize]) -> crate::Result<BTreeMap<usize, usize>> {
++    let mut result = BTreeMap::new();
++    const MARKER: &[u8] = b"startxref";
++    for (position, window) in bytes.windows(MARKER.len()).enumerate() {
++        if window != MARKER || position == 0 || !bytes[position - 1].is_ascii_whitespace() {
++            continue;
++        }
++        let remainder = &bytes[position + MARKER.len()..];
++        if !remainder.first().is_some_and(u8::is_ascii_whitespace) {
++            continue;
++        }
++        let suffix = remainder.trim_ascii_start();
++        let digits = suffix
++            .iter()
++            .take_while(|byte| byte.is_ascii_digit())
++            .count();
++        let Some(offset) = std::str::from_utf8(&suffix[..digits])
++            .ok()
++            .and_then(|value| value.parse::<usize>().ok())
++        else {
++            continue;
++        };
++        if !chain.contains(&offset) || offset >= position {
++            continue;
++        }
++        let after_digits = &suffix[digits..];
++        if !after_digits.first().is_some_and(u8::is_ascii_whitespace) {
++            continue;
++        }
++        let ending = after_digits.trim_ascii_start();
++        let Some(trailer) = ending.strip_prefix(b"%%EOF") else {
++            continue;
++        };
++        if trailer
++            .first()
++            .is_some_and(|byte| !byte.is_ascii_whitespace())
++        {
++            continue;
++        }
++        let end = bytes.len() - trailer.trim_ascii_start().len();
++        if result.insert(offset, end).is_some() {
++            return Err(unavailable("ambiguous revision marker"));
++        }
++    }
++    Ok(result)
++}
++
++fn next_box(data: &[u8]) -> crate::Result<(&[u8], &[u8], &[u8])> {
++    let invalid = || unavailable("malformed JUMBF for cross-store aggregation");
++    let header = data.get(..8).ok_or_else(invalid)?;
++    let short = u32::from_be_bytes(header[..4].try_into().map_err(|_| invalid())?);
++    let (size, header_size) = if short == 1 {
++        let large = data.get(8..16).ok_or_else(invalid)?;
++        let size = u64::from_be_bytes(large.try_into().map_err(|_| invalid())?);
++        (usize::try_from(size).map_err(|_| invalid())?, 16)
++    } else {
++        (short as usize, 8)
++    };
++    if size < header_size || size > data.len() {
++        return Err(invalid());
++    }
++    Ok((&header[4..8], &data[header_size..size], &data[size..]))
++}
++
++fn descriptor(data: &[u8]) -> crate::Result<(String, String, &[u8])> {
++    let (kind, body, remaining) = next_box(data)?;
++    if kind != b"jumd" {
++        return Err(unavailable("missing JUMBF description"));
++    }
++    let desc = BoxReader::read_desc_box(&mut Cursor::new(body), (body.len() + 8) as u64)?;
++    Ok((desc.uuid(), desc.label(), remaining))
++}
++
++fn merge<'a>(stores: impl Iterator<Item = &'a [u8]>) -> crate::Result<Vec<u8>> {
++    let mut merged = vec![0, 0, 0, 0, b'j', b'u', b'm', b'b'];
++    let mut seen = HashSet::new();
++    for store in stores {
++        let (kind, body, trailing) = next_box(store)?;
++        if kind != b"jumb" || trailing.iter().any(|&byte| byte != 0) {
++            return Err(unavailable("not a standalone JUMBF superbox"));
++        }
++        let (uuid, _, mut children) = descriptor(body)?;
++        if uuid != CAI_BLOCK_UUID || children.is_empty() {
++            return Err(unavailable("not a C2PA store"));
++        }
++        if merged.len() == 8 {
++            merged.extend_from_slice(&body[..body.len() - children.len()]);
++        }
++        while !children.is_empty() {
++            let (kind, child, remaining) = next_box(children)?;
++            let (_, label, _) = descriptor(child)?;
++            if kind != b"jumb" || label.is_empty() || !seen.insert(label) {
++                return Err(unavailable("ambiguous manifest label"));
++            }
++            let exact = &children[..children.len() - remaining.len()];
++            if merged.len() + exact.len() > MAX_STORE {
++                return Err(unavailable("combined C2PA store exceeds size limit"));
++            }
++            merged.extend_from_slice(exact);
++            children = remaining;
++        }
++    }
++    let size = merged.len() as u32;
++    merged[..4].copy_from_slice(&size.to_be_bytes());
++    Ok(merged)
++}
+--- a/sdk/src/crypto/cose/cawg.rs
++++ b/sdk/src/crypto/cose/cawg.rs
+@@ -29,6 +29,7 @@
+ use crate::{
+     crypto::{
+         asn1::rfc3161::TstInfo,
++        internal::time::utc_now,
+         time_stamp::{verify_time_stamp, TimeStampError},
+     },
+     log_item,
+@@ -314,7 +315,7 @@
+ 
+             let acceptable = interim_certificate_is_acceptable(
+                 &certificates[0],
+-                Utc::now(),
++                utc_now(),
+                 timestamp,
+                 &effective_policy,
+             );
+--- a/sdk/src/crypto/cose/certificate_profile.rs
++++ b/sdk/src/crypto/cose/certificate_profile.rs
+@@ -14,7 +14,6 @@
+ use asn1_rs::{Any, Class, FromDer, Header, Tag};
+ use chrono::{DateTime, Utc};
+ use thiserror::Error;
+-use web_time::SystemTime;
+ use x509_parser::{
+     certificate::{BasicExtension, X509Certificate},
+     der_parser::{ber::parse_ber_sequence, oid},
+@@ -25,7 +24,7 @@
+ };
+ 
+ use crate::{
+-    crypto::{asn1::rfc3161::TstInfo, cose::CertificateTrustPolicy},
++    crypto::{asn1::rfc3161::TstInfo, cose::CertificateTrustPolicy, internal::time::utc_now},
+     log_item,
+     status_tracker::StatusTracker,
+     validation_results::validation_codes::*,
+@@ -159,14 +158,8 @@
+     } else {
+         // No valid time stamp was associated with this signature: Ensure that the
+         // timestamp is valid now.
+-        let Ok(now) = SystemTime::now().duration_since(web_time::UNIX_EPOCH) else {
+-            return Err(CertificateProfileError::InternalError(
+-                "system time invalid".to_string(),
+-            ));
+-        };
+-
+         if !signcert.validity().is_valid_at(
+-            x509_parser::time::ASN1Time::from_timestamp(now.as_secs() as i64)
++            x509_parser::time::ASN1Time::from_timestamp(utc_now().timestamp())
+                 .map_err(|_| CertificateProfileError::InvalidCertificate)?,
+         ) {
+             log_item!("", "certificate expired", "check_certificate_profile")
+--- a/sdk/src/crypto/cose/certificate_trust/rust_native.rs
++++ b/sdk/src/crypto/cose/certificate_trust/rust_native.rs
+@@ -15,13 +15,15 @@
+ use c2pa_raw_crypto::{
+     oids::*, validator_for_sig_and_hash_algs, RawSignatureValidationError, SigningAlg,
+ };
+-use web_time::{SystemTime, UNIX_EPOCH};
+ use x509_parser::{
+     certificate::{TbsCertificate, X509Certificate},
+     x509::AlgorithmIdentifier,
+ };
+ 
+-use crate::crypto::cose::{CertificateTrustError, CertificateTrustPolicy, TrustAnchorType};
++use crate::crypto::{
++    cose::{CertificateTrustError, CertificateTrustPolicy, TrustAnchorType},
++    internal::time::utc_now,
++};
+ 
+ /// Convert a [`c2pa_raw_crypto::Oid`] into a `bcder::Oid` by reusing the OID's
+ /// DER content octets directly.
+@@ -73,13 +75,7 @@
+     // finds a match, so a check placed inside that loop would only ever run
+     // for the certs from the anchor match onward, silently skipping every
+     // cert between that match and the leaf.
+-    let check_time = match signing_time_epoch {
+-        Some(t) => t,
+-        None => SystemTime::now()
+-            .duration_since(UNIX_EPOCH)
+-            .map_err(|_| CertificateTrustError::InternalError("system time invalid".to_string()))?
+-            .as_secs() as i64,
+-    };
++    let check_time = signing_time_epoch.unwrap_or_else(|| utc_now().timestamp());
+     let check_time = x509_parser::time::ASN1Time::from_timestamp(check_time)
+         .map_err(|_| CertificateTrustError::CertificateNotTrusted)?;
+     // The end-entity certificate's validity is reported by the certificate
+--- a/sdk/src/crypto/internal/time.rs
++++ b/sdk/src/crypto/internal/time.rs
+@@ -13,8 +13,20 @@
+ 
+ use chrono::{DateTime, Utc};
+ 
++static DOC_PROVENANCE_TIME: std::sync::OnceLock<DateTime<Utc>> = std::sync::OnceLock::new();
++
++/// Set a single verification clock for this isolated, single-request worker process.
++pub fn set_doc_provenance_verification_time(value: &str) -> bool {
++    DateTime::parse_from_rfc3339(value)
++        .ok()
++        .is_some_and(|time| DOC_PROVENANCE_TIME.set(time.with_timezone(&Utc)).is_ok())
++}
++
+ /// Return the current time in UTC.
+ pub(crate) fn utc_now() -> DateTime<Utc> {
++    if let Some(value) = DOC_PROVENANCE_TIME.get() {
++        return *value;
++    }
+     #[cfg(not(target_arch = "wasm32"))]
+     {
+         Utc::now()
+--- a/sdk/src/lib.rs
++++ b/sdk/src/lib.rs
+@@ -204,6 +204,7 @@
+ /// Cryptography primitives.
+ #[doc(hidden)]
+ pub mod crypto;
++pub use crypto::internal::time::set_doc_provenance_verification_time;
+ 
+ /// Dynamic assertions are a new feature that allows you to add assertions to a C2PA file as a part of the signing process.
+ #[doc(hidden)]
