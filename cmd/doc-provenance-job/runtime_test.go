@@ -44,16 +44,23 @@ func TestRuntimeRejectsUnverifiedIdentity(t *testing.T) {
 		}
 		env[tc.name] = old
 	}
-	for _, image := range []string{"", "repository:tag", "repository@sha256:" + strings.Repeat("b", 64)} {
+	image := env["DOCPROV_IMAGE_DIGEST"]
+	for _, tc := range []struct {
+		actual string
+		err    error
+	}{
+		{"", nil}, {"repository:tag", nil}, {"repository@sha256:" + strings.Repeat("b", 64), nil},
+		{"@" + image, nil}, {"repository@" + image, errors.New("metadata read failed")},
+	} {
 		exit := productionCLI(t.Context(), nil, func(key string) string { return env[key] }, io.Discard, t.TempDir(),
 			func(_ context.Context, endpoint string) (string, error) {
 				if endpoint != metadataURL {
 					t.Fatalf("wrong endpoint: %s", endpoint)
 				}
-				return image, nil
+				return tc.actual, tc.err
 			}, noLaunch)
 		if exit != 1 {
-			t.Fatalf("unverified image %q: exit %d", image, exit)
+			t.Fatalf("unverified image %q (%v): exit %d", tc.actual, tc.err, exit)
 		}
 	}
 }

@@ -138,3 +138,30 @@ func TestReadRequestRejectsUnsafeOrUnversionedEntries(t *testing.T) {
 		}
 	}
 }
+
+func TestCollectCarriesTheRemainingBudgetAcrossInputs(t *testing.T) {
+	sizes := map[string]int64{"a": 500 << 20, "b": 1 << 20, "c": 1}
+	var limits []int64
+	ops := jobOps{fetch: func(_ context.Context, _, key, _, _ string, limit int64) (int64, error) {
+		limits = append(limits, limit)
+		return sizes[key], nil
+	}}
+	_, _, _ = collect(t.Context(), ops, "example", []input{{Key: "a"}, {Key: "b"}, {Key: "c"}}, t.TempDir())
+	if want := []int64{64 << 20, 12 << 20, 11 << 20}; !reflect.DeepEqual(limits, want) {
+		t.Fatalf("fetch budgets %v, want %v", limits, want)
+	}
+}
+
+func TestVerifyRowsRejectsFailedExitAndMismatchedTrust(t *testing.T) {
+	report := []byte(`{"schema_version":1,"complete":true,"trust_policy_sha256":"other","results":[{"index":1}]}`)
+	for _, tc := range []struct {
+		code int
+		want string
+	}{{2, "verifier_execution_failed"}, {0, "verifier_report_invalid"}} {
+		ops := jobOps{verify: func(context.Context, ...string) ([]byte, int, error) { return report, tc.code, nil }}
+		_, err := verifyRows(t.Context(), ops, "trust.json", "expected", []string{"p"}, []int{0}, make([]object, 1))
+		if err == nil || err.Error() != tc.want {
+			t.Fatalf("exit %d: error %v, want %s", tc.code, err, tc.want)
+		}
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -274,5 +275,35 @@ func TestFingerprintExactMaximumAndOverflow(t *testing.T) {
 	}
 	if _, err := fingerprintFile(t.Context(), path); err == nil {
 		t.Fatal("oversized snapshot accepted")
+	}
+}
+
+func TestBatchLimitAccumulatesAcrossEveryInput(t *testing.T) {
+	inputDir, stageDir := t.TempDir(), t.TempDir()
+	var paths []string
+	for _, name := range []string{"first.pdf", "second.pdf", "third.pdf"} {
+		path := filepath.Join(inputDir, name)
+		writeInput(t, path, "%PDF-1.7\npayload")
+		paths = append(paths, path)
+	}
+	opts := options{paths: paths, format: "json"}
+	r := inspectAll(t.Context(), opts, strings.NewReader(""), stageDir, staged{}, 48, inspectFixture(t))
+	if r.Results[2].Processing != "completed" {
+		t.Fatalf("three 16-byte inputs fit in 48 bytes, got %+v", r.Results)
+	}
+	r = inspectAll(t.Context(), opts, strings.NewReader(""), stageDir, staged{}, 47, inspectFixture(t))
+	if r.Results[1].Processing != "completed" || r.Results[2].Code != "input_unavailable" {
+		t.Fatalf("the third input exceeds 47 bytes, got %+v", r.Results)
+	}
+}
+
+func TestOpenCheckedRefusesANonRegularFile(t *testing.T) {
+	fifo := filepath.Join(t.TempDir(), "fifo")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if input, err := openChecked(fifo); err == nil {
+		input.Close()
+		t.Fatal("opened a FIFO as a regular input")
 	}
 }

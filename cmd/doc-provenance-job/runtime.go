@@ -52,8 +52,8 @@ func (r ecsRuntime) confirm(ctx context.Context, metadata metadataReader) bool {
 		return false
 	}
 	actual, err := metadata(ctx, r.metadata)
-	repository, digest, found := strings.CutLast(actual, "@")
-	return err == nil && found && repository != "" && digest == r.image
+	repository, digest, _ := strings.CutLast(actual, "@")
+	return err == nil && repository != "" && digest == r.image
 }
 
 func (r ecsRuntime) childEnvironment(path string) []string {
