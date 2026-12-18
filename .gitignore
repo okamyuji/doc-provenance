@@ -15,8 +15,3 @@
 *.pfx
 *.olean
 *.ilean
-/build/
-/.gradle/
-/.kotlin/
-/modules/*/build/
-__pycache__/

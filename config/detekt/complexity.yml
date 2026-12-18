@@ -1,6 +1,0 @@
-build:
-  maxIssues: -1
-complexity:
-  CyclomaticComplexMethod:
-    active: true
-    threshold: 1
