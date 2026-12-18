@@ -24,4 +24,4 @@ jobs:
           java-version: "21"
           cache: gradle
       - name: Run Kotlin checks
-        run: ./gradlew check koverVerify
+        run: sh scripts/kotlin-gate.sh

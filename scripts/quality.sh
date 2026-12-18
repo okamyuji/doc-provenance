@@ -6,6 +6,9 @@ cd "$root"
 mkdir -p .quality
 run_dir=$(mktemp -d "$root/.quality/run.XXXXXX")
 printf 'Quality reports: %s\n' "$run_dir"
+kotlin_status=0
+sh scripts/kotlin-gate.sh || kotlin_status=$?
+
 go build ./...
 go test ./... -coverprofile="$run_dir/coverage.out"
 go vet ./...
@@ -42,6 +45,5 @@ if float(total.rstrip("%")) < 80:
 if highest >= 15:
     raise SystemExit("A Go function has CRAP >= 15")
 PY
-./gradlew check koverVerify pitest detektComplexity koverXmlReport
-python3 scripts/kotlin-crap.py "$root"
+[ "$kotlin_status" -eq 0 ] || exit "$kotlin_status"
 exit "$mutation_status"

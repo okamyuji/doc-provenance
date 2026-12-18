@@ -38,10 +38,10 @@ configure(subprojects.filter { it.childProjects.isEmpty() }) {
         config.setFrom(rootProject.file("config/detekt/detekt.yml"))
     }
 
-    // Per-function complexity for the CRAP score. maxIssues = -1 keeps this
-    // measuring task from failing on the findings it exists to list.
+    // Threshold 1 (config/detekt/complexity.yml) makes detekt list every function;
+    // maxIssues = -1 stops that listing from failing the task.
     tasks.register<io.gitlab.arturbosch.detekt.Detekt>("detektComplexity") {
-        description = "Reports cyclomatic complexity of every function for scripts/crap.py."
+        description = "Reports cyclomatic complexity of every function for scripts/kotlin-crap.py."
         setSource(files("src/main/kotlin"))
         config.setFrom(rootProject.file("config/detekt/complexity.yml"))
         buildUponDefaultConfig = false
