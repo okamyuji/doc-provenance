@@ -1,4 +1,0 @@
-complexity:
-  CyclomaticComplexMethod:
-    active: true
-    threshold: 15

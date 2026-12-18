@@ -11,17 +11,3 @@ permissions:
 jobs:
   go:
     uses: ./.github/workflows/go-checks.yml
-  kotlin:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
-        with:
-          distribution: temurin
-          java-version: "21"
-          cache: gradle
-      - name: Run Kotlin checks
-        run: sh scripts/kotlin-gate.sh

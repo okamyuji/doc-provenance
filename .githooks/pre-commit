@@ -2,9 +2,10 @@
 set -eu
 
 cd "$(git rev-parse --show-toplevel)"
-set -- "*.go" go.mod go.sum .golangci.yml internal modules "*.kts" gradle gradle.properties gradlew gradlew.bat config/detekt .editorconfig
+# Tests read testdata from the working tree, so it must match what is committed.
+set -- "*.go" go.mod go.sum .golangci.yml "*/testdata/*"
 if ! git diff --quiet -- "$@" || [ -n "$(git ls-files --others --exclude-standard -- "$@")" ]; then
-    printf "%s\n" "Stage Go, Kotlin and build configuration changes before running the checks." >&2
+    printf "%s\n" "Stage Go source, test data and configuration changes before running the checks." >&2
     exit 1
 fi
 
@@ -19,7 +20,3 @@ govulncheck ./...
 staticcheck ./...
 golangci-lint run
 go test -shuffle=on -count=1 ./...
-
-if [ -n "$(git diff --cached --name-only -- modules internal/decision/testdata "*.kts" gradle gradle.properties gradlew gradlew.bat config/detekt .editorconfig)" ]; then
-    ./gradlew check koverVerify
-fi

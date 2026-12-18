@@ -202,3 +202,19 @@ printf '%s\n' '{"type":"result","version":1,"stage":"blocked"}'`)
 		t.Fatalf("calls %d, PDF result %+v, err %v", calls, result, err)
 	}
 }
+
+func TestUnsafeWorkerFieldsAreRejectedOneAtATime(t *testing.T) {
+	safe := workerMessage{Binding: "matched", Chain: "trusted", EngineVersion: "1.0"}
+	if !safeWorkerResult(safe) {
+		t.Fatalf("rejected safe result %+v", safe)
+	}
+	for _, unsafe := range []workerMessage{
+		{Binding: "bad value", Chain: "trusted", EngineVersion: "1.0"},
+		{Binding: "matched", Chain: "bad value", EngineVersion: "1.0"},
+		{Binding: "matched", Chain: "trusted", EngineVersion: "bad value"},
+	} {
+		if safeWorkerResult(unsafe) {
+			t.Fatalf("accepted unsafe result %+v", unsafe)
+		}
+	}
+}

@@ -71,6 +71,8 @@ Goのチェックツールをインストールし、このクローンにコミ
 go install golang.org/x/vuln/cmd/govulncheck@v1.7.0
 go install honnef.co/go/tools/cmd/staticcheck@v0.8.2
 go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
+go install github.com/go-gremlins/gremlins/cmd/gremlins@v0.9.0
+go install github.com/padiazg/go-crap@v0.5.1
 git config --local core.hooksPath .githooks
 ```
 
@@ -82,7 +84,7 @@ sh formal/check-lean.sh
 sh scripts/quality.sh
 ```
 
-[TLA+のモデル](formal/DocProvenance.tla)はDocker上のTLCで検査します。[Lean 4の証明](formal/Decisions.lean)は32ケースを再現し、Goのテストと照合します。品質スクリプトはGremlinsとgo-crapを使用し、レポートをローカルの `.quality/` へ出力します。
+[TLA+のモデル](formal/DocProvenance.tla)はDocker上のTLCで検査します。[Lean 4の証明](formal/Decisions.lean)はGoのテストと同じケースを再現し、結果を照合します。品質スクリプトはGremlinsとgo-crapを使用し、レポートをローカルの `.quality/` へ出力します。
 
 ## ライセンス
 

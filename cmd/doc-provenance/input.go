@@ -77,11 +77,16 @@ func openRegular(path string) (*os.File, error) {
 	if !info.Mode().IsRegular() {
 		return nil, errors.New("input is not a regular file")
 	}
+	return openChecked(path)
+}
+
+// The path can be replaced between Lstat and open, so the opened file is checked again.
+func openChecked(path string) (*os.File, error) {
 	input, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return nil, err
 	}
-	info, err = input.Stat()
+	info, err := input.Stat()
 	if err != nil || !info.Mode().IsRegular() {
 		input.Close()
 		return nil, errors.New("input changed while opening")

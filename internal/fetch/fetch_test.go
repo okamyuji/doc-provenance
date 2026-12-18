@@ -367,3 +367,10 @@ func inMemoryHTTP(t *testing.T, expected string, respond func(*http.Request) (in
 		return client, nil
 	}
 }
+
+func TestPublicAddressesRejectsAnEmptyLookup(t *testing.T) {
+	empty := func(context.Context, string, string) ([]netip.Addr, error) { return nil, nil }
+	if addresses, err := publicAddresses(t.Context(), empty, "resolver.example.test"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("addresses %v, error %v", addresses, err)
+	}
+}
