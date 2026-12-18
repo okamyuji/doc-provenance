@@ -15,3 +15,7 @@
 *.pfx
 *.olean
 *.ilean
+/build/
+/.gradle/
+/.kotlin/
+/modules/*/build/

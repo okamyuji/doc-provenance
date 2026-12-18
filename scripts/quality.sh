@@ -42,4 +42,6 @@ if float(total.rstrip("%")) < 80:
 if highest >= 15:
     raise SystemExit("A Go function has CRAP >= 15")
 PY
+./gradlew check koverVerify pitest detektComplexity koverXmlReport
+python3 scripts/kotlin-crap.py "$root"
 exit "$mutation_status"
