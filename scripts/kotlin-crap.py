@@ -28,7 +28,7 @@ def complexity_by_function(detekt_xml):
             match = MESSAGE.search(error.get("message", ""))
             if match:
                 key = (os.path.basename(file.get("name")), match.group(1))
-                found.setdefault(key, []).append((int(error.get("line")), int(match.group(2))))
+                found.setdefault(key, []).append(int(match.group(2)))
     return found
 
 
@@ -48,7 +48,7 @@ def measure(detekt_xml, kover_xml):
             entries = complexity.get((source, name))
             if not entries:
                 raise ValueError(f"{source}:{name} has no detekt complexity entry")
-            comp = max(c for _, c in entries)
+            comp = max(entries)
             covered, missed = int(line.get("covered")), int(line.get("missed"))
             cov = covered / (covered + missed)
             rows.append((comp**2 * (1 - cov) ** 3 + comp, f"{source}:{name}"))

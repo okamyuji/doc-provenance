@@ -4,6 +4,7 @@ import os
 import unittest
 
 spec = importlib.util.spec_from_file_location("kotlin_crap", os.path.join(os.path.dirname(__file__), "kotlin-crap.py"))
+assert spec and spec.loader
 crap = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(crap)
 
@@ -37,6 +38,11 @@ class MeasureTest(unittest.TestCase):
         )
         self.assertEqual(len(rows), 2)
         self.assertEqual(sorted(round(r[0]) for r in rows), [5, 30])
+
+    def test_finding_without_line_attribute_is_measured(self):
+        report = '<checkstyle><file name="/p/A.kt"><error message="The function f appears x (complexity: 2). x"/></file></checkstyle>'
+        rows = crap.measure(report, kover(("f", "()V", 0, 1)))
+        self.assertEqual(rows, [(2, "A.kt:f")])
 
     def test_method_without_complexity_entry_fails(self):
         with self.assertRaisesRegex(ValueError, "A.kt:g has no detekt"):
